@@ -1,159 +1,269 @@
 import cv2
 import numpy as np
-from PIL import Image
 import streamlit as st
-
-st.set_page_config(
-    page_title="CGIP Image Enhancer & Color Generator",
-    layout="wide",
-)
-
-st.title("Image Enhancement & Color Generation (CGIP Mini Project)")
-st.caption("Upload an image or use the built-in test pattern on the left to experiment in real time.")
+from PIL import Image
 
 
-def make_sample_image() -> np.ndarray:
-    """Fallback gradient + geometric shape image so you can test immediately."""
-    x = np.linspace(0, 255, 400, dtype=np.uint8)
-    grid = np.tile(x, (300, 1))
-    img = cv2.merge([grid, np.roll(grid, 80, axis=1), np.roll(grid, 160, axis=1)])
-    cv2.circle(img, (120, 150), 55, (240, 240, 240), -1)
-    cv2.rectangle(img, (210, 95), (340, 205), (40, 40, 40), -1)
-    return img
+cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+face_cascade = cv2.CascadeClassifier(cascade_path)
 
 
-def apply_clahe_lab(img_bgr: np.ndarray, clip_limit: float = 2.0, grid_size: int = 8) -> np.ndarray:
-    """Contrast Limited Adaptive Histogram Equalization on LAB Lightness channel."""
-    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
-    l_chan, a_chan, b_chan = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(grid_size, grid_size))
-    l_enhanced = clahe.apply(l_chan)
-    return cv2.cvtColor(cv2.merge([l_enhanced, a_chan, b_chan]), cv2.COLOR_LAB2BGR)
+if face_cascade.empty():
+    raise RuntimeError(f"Could not load face cascade: {cascade_path}")
+
+st.set_page_config(page_title="Image Enhancement & Color Generation", layout="wide")
+st.title("Image Enhancement & Color Generation")
+st.caption("Upload an image, enhance it, apply color effects, or detect faces.")
 
 
-def apply_gamma(img_bgr: np.ndarray, gamma: float) -> np.ndarray:
-    """Power-law (gamma) intensity transformation using a 256-entry lookup table."""
-    inv_gamma = 1.0 / max(gamma, 0.01)
-    lut = np.array([((i / 255.0) ** inv_gamma) * 255.0 for i in range(256)], dtype=np.uint8)
-    return cv2.LUT(img_bgr, lut)
+def make_sample_image(width=640, height=420):
+    """Create a colorful test image when no upload is provided."""
+    image = np.zeros((height, width, 3), dtype=np.uint8)
+    image[:] = (35, 45, 65)  # RGB
+
+    cv2.circle(image, (width // 2, height // 2), 110, (40, 170, 240), -1)
+    cv2.rectangle(image, (35, 35), (190, 150), (220, 90, 100), -1)
+    cv2.putText(
+        image, "CGIP", (width // 2 - 75, height - 35),
+        cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 255, 255), 3
+    )
+    return image
 
 
-def apply_sharpen(img_bgr: np.ndarray, amount: float, sigma: float = 1.8) -> np.ndarray:
-    """Unsharp masking for edge sharpening."""
-    if amount <= 0:
-        return img_bgr
-    blurred = cv2.GaussianBlur(img_bgr, (0, 0), sigmaX=sigma)
-    return cv2.addWeighted(img_bgr, 1.0 + amount, blurred, -amount, 0)
+def enhance_image(image, clip_limit, gamma, sharpen):
+    """Apply CLAHE, gamma correction, and unsharp masking to an RGB image."""
+    lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
+    lightness, a, b = cv2.split(lab)
+
+    clahe = cv2.createCLAHE(
+        clipLimit=float(clip_limit),
+        tileGridSize=(8, 8),
+    )
+    lightness = clahe.apply(lightness)
+    enhanced = cv2.cvtColor(cv2.merge((lightness, a, b)), cv2.COLOR_LAB2RGB)
+
+    gamma = max(float(gamma), 0.01)
+    lut = np.array([
+        np.clip(((i / 255.0) ** (1.0 / gamma)) * 255, 0, 255)
+        for i in range(256)
+    ], dtype=np.uint8)
+    enhanced = cv2.LUT(enhanced, lut)
+
+    if sharpen > 0:
+        blurred = cv2.GaussianBlur(enhanced, (0, 0), 1.8)
+        enhanced = cv2.addWeighted(
+            enhanced, 1.0 + float(sharpen),
+            blurred, -float(sharpen), 0
+        )
+
+    return enhanced
 
 
-def apply_color_mode(
-    img_bgr: np.ndarray,
-    mode: str,
-    hue_shift: int,
-    sat_scale: float,
-) -> np.ndarray:
-    """Adjust HSV channels and optionally map grayscale intensity to a pseudo-color map."""
-    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
-    hsv[:, :, 0] = (hsv[:, :, 0] + hue_shift) % 180.0
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * sat_scale, 0.0, 255.0)
-    out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+def adjust_hsv(image, hue_shift, saturation):
+    """Adjust hue and saturation; OpenCV hue values range from 0 to 179."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV).astype(np.float32)
+    hsv[:, :, 0] = (hsv[:, :, 0] + hue_shift) % 180
+    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * saturation, 0, 255)
+    hsv = hsv.astype(np.uint8)
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
 
-    colormaps = {
-        "Original / HSV Adjusted": None,
-        "False Color - Turbo": cv2.COLORMAP_TURBO,
-        "False Color - Inferno": cv2.COLORMAP_INFERNO,
-        "False Color - Ocean": cv2.COLORMAP_OCEAN,
-        "False Color - Bone": cv2.COLORMAP_BONE,
+
+def apply_pseudocolor(image, palette_name):
+    """Apply an OpenCV color map to an image's grayscale intensity."""
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    maps = {
+        "Turbo": cv2.COLORMAP_TURBO,
+        "Inferno": cv2.COLORMAP_INFERNO,
+        "Ocean": cv2.COLORMAP_OCEAN,
+        "Bone": cv2.COLORMAP_BONE,
     }
-    cmap = colormaps.get(mode)
-    if cmap is not None:
-        gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
-        out = cv2.applyColorMap(gray, cmap)
-    return out
+    colored_bgr = cv2.applyColorMap(gray, maps[palette_name])
+    return cv2.cvtColor(colored_bgr, cv2.COLOR_BGR2RGB)
 
 
-# ---------------- Sidebar: Input & Controls ----------------
-st.sidebar.header("1. Input Image")
-input_source = st.sidebar.radio(
-    "Choose input source",
-    ["Upload File (JPG/PNG)", "Built-in Test Pattern", "Camera Snapshot"],
+def posterize(image, levels):
+    """Reduce the number of available values per color channel."""
+    levels = max(2, int(levels))
+    step = 255 / (levels - 1)
+    return np.clip(np.round(image / step) * step, 0, 255).astype(np.uint8)
+
+
+def apply_geometric_transform(image, angle, tx, ty, scale):
+    """Rotate, translate, and scale an RGB image."""
+    height, width = image.shape[:2]
+    center = (width / 2, height / 2)
+
+    matrix = cv2.getRotationMatrix2D(center, angle, scale)
+    matrix[0, 2] += tx
+    matrix[1, 2] += ty
+
+    return cv2.warpAffine(
+        image,
+        matrix,
+        (width, height),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0),
+    )
+
+
+def detect_faces(image):
+    """Detect frontal faces and merge overlapping detections."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    gray = cv2.equalizeHist(gray)
+
+    faces = face_cascade.detectMultiScale(
+    gray,
+    scaleFactor=1.15,       # Larger steps reduce duplicate detections
+    minNeighbors=7,         # Higher value filters weak false positives
+    minSize=(60, 60),       # Ignore small regions
+    flags=cv2.CASCADE_SCALE_IMAGE
+    )
+
+    if face_cascade.empty():
+        raise RuntimeError("OpenCV could not load its face-detection model.")
+
+    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=7)
+
+    # Merge overlapping boxes. OpenCV expects [x, y, width, height].
+    boxes = [[int(x), int(y), int(w), int(h)] for x, y, w, h in faces]
+    kept = cv2.dnn.NMSBoxes(
+        boxes,
+        [1.0] * len(boxes),
+        score_threshold=0.0,
+        nms_threshold=0.35,
+    )
+
+    result = image.copy()
+    count = 0
+
+    if len(kept) > 0:
+        for index in np.array(kept).flatten():
+            x, y, w, h = boxes[index]
+            cv2.rectangle(result, (x, y), (x + w, y + h), (0, 255, 0), 3)
+            count += 1
+
+    return result, count
+        
+
+
+# Input image
+upload = st.file_uploader(
+    "Upload an image",
+    type=["jpg", "jpeg", "png"],
 )
 
-original_bgr = None
-
-if input_source == "Upload File (JPG/PNG)":
-    uploaded = st.sidebar.file_uploader("Upload JPG / PNG", type=["jpg", "jpeg", "png"])
-    if uploaded is not None:
-        pil_img = Image.open(uploaded).convert("RGB")
-        original_bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
-    else:
-        st.sidebar.info("No file uploaded yet — showing built-in test pattern.")
-        original_bgr = make_sample_image()
-
-elif input_source == "Camera Snapshot":
-    camera_photo = st.camera_input("Take a photo")
-    if camera_photo is not None:
-        pil_img = Image.open(camera_photo).convert("RGB")
-        original_bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
-    else:
-        st.info("Capture a photo above or switch input source in the sidebar.")
-        original_bgr = make_sample_image()
-
+if upload:
+    try:
+        image = np.array(Image.open(upload).convert("RGB"))
+    except Exception as exc:
+        st.error(f"Could not read that image: {exc}")
+        st.stop()
 else:
-    original_bgr = make_sample_image()
+    st.info("Upload a photo, or try the built-in test pattern.")
+    image = make_sample_image()
 
-st.sidebar.header("2. Image Enhancement")
-use_clahe = st.sidebar.checkbox("Apply CLAHE (Contrast Limited)", value=False)
-clip_limit = st.sidebar.slider("CLAHE Clip Limit", 1.0, 6.0, 2.0, 0.2, disabled=not use_clahe)
-gamma = st.sidebar.slider("Gamma Correction", 0.2, 3.0, 1.0, 0.05)
-sharpen = st.sidebar.slider("Sharpening Strength", 0.0, 2.5, 0.0, 0.1)
+# Sidebar controls
+st.sidebar.header("Enhancement")
 
-st.sidebar.header("3. Color Generation")
-color_mode = st.sidebar.selectbox(
-    "Color Mode",
-    [
-        "Original / HSV Adjusted",
-        "False Color - Turbo",
-        "False Color - Inferno",
-        "False Color - Ocean",
-        "False Color - Bone",
-    ],
+if st.sidebar.button("Reset enhancement"):
+    st.session_state["clip_limit"] = 2.0
+    st.session_state["gamma"] = 1.0
+    st.session_state["sharpen"] = 0.0
+
+clip_limit = st.sidebar.slider(
+    "CLAHE contrast", 1.0, 6.0, 2.0, 0.1, key="clip_limit"
 )
-hue_shift = st.sidebar.slider("Hue Shift (HSV)", 0, 179, 0, 1)
-sat_scale = st.sidebar.slider("Saturation Multiplier", 0.0, 2.5, 1.0, 0.05)
+gamma = st.sidebar.slider(
+    "Gamma", 0.2, 3.0, 1.0, 0.1, key="gamma"
+)
+sharpen = st.sidebar.slider(
+    "Sharpening", 0.0, 2.5, 0.0, 0.1, key="sharpen"
+)
 
-# ---------------- Processing Pipeline ----------------
-processed = original_bgr.copy()
+st.sidebar.header("Color")
 
-if use_clahe:
-    processed = apply_clahe_lab(processed, clip_limit=clip_limit, grid_size=8)
+if st.sidebar.button("Reset color"):
+    st.session_state["hue_shift"] = 0
+    st.session_state["saturation"] = 1.0
+    st.session_state["effect"] = "None"
+    st.session_state["posterize_levels"] = 6
 
-processed = apply_gamma(processed, gamma)
-processed = apply_sharpen(processed, sharpen)
-processed = apply_color_mode(processed, color_mode, hue_shift, sat_scale)
+hue_shift = st.sidebar.slider("Hue shift", 0, 179, 0, key="hue_shift")
+saturation = st.sidebar.slider(
+    "Saturation", 0.0, 2.5, 1.0, 0.1, key="saturation"
+)
+effect = st.sidebar.selectbox(
+    "Color effect",
+    ["None", "Turbo", "Inferno", "Ocean", "Bone", "Posterize"],
+    key="effect",
+)
+posterize_levels = st.sidebar.slider(
+    "Posterize levels", 2, 16, 6, key="posterize_levels"
+)
 
-# ---------------- Display ----------------
-orig_rgb = cv2.cvtColor(original_bgr, cv2.COLOR_BGR2RGB)
-proc_rgb = cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
+st.sidebar.header("Geometric operations")
 
-h, w = original_bgr.shape[:2]
-st.markdown(f"**Resolution:** `{w} × {h}` px | **Mode:** `{color_mode}`")
+if st.sidebar.button("Reset geometric operations"):
+    st.session_state["angle"] = 0
+    st.session_state["tx"] = 0
+    st.session_state["ty"] = 0
+    st.session_state["scale"] = 1.0
 
-col1, col2 = st.columns(2)
-with col1:
-    st.subheader("Original Image")
-    st.image(orig_rgb, use_container_width=True)
+angle = st.sidebar.slider(
+    "Rotation (degrees)", -180, 180, 0, key="angle"
+)
+tx = st.sidebar.slider(
+    "Horizontal translation", -200, 200, 0, key="tx"
+)
+ty = st.sidebar.slider(
+    "Vertical translation", -200, 200, 0, key="ty"
+)
+scale = st.sidebar.slider(
+    "Scaling", 0.1, 2.0, 1.0, 0.1, key="scale"
+)
 
-with col2:
-    st.subheader("Processed Output")
-    st.image(proc_rgb, use_container_width=True)
+
+# Process image
+processed = enhance_image(image, clip_limit, gamma, sharpen)
+processed = adjust_hsv(processed, hue_shift, saturation)
+
+if effect in ["Turbo", "Inferno", "Ocean", "Bone"]:
+    processed = apply_pseudocolor(processed, effect)
+elif effect == "Posterize":
+    processed = posterize(processed, posterize_levels)
+
+# Apply geometric operations
+processed = apply_geometric_transform(processed, angle, tx, ty, scale)
+
+# Face detection
+if st.sidebar.button("Detect faces"):
+    try:
+        face_result, face_count = detect_faces(image)
+        st.subheader("Face detection")
+        if face_count:
+            st.success(f"Detected {face_count} face(s).")
+        else:
+            st.info("No faces detected. Try a clear, front-facing photo with good lighting.")
+        st.image(face_result, caption="Face detection result")
+    except Exception as exc:
+        st.error(f"Face detection failed: {exc}")
+
+# Image comparison
+st.subheader("Image comparison")
+left, right = st.columns(2)
+left.image(image, caption=f"Original — {image.shape[1]} × {image.shape[0]}", use_container_width=True)
+right.image(processed, caption="Processed", use_container_width=True)
 
 # Download button
-success, buf = cv2.imencode(".png", processed)
+success, encoded = cv2.imencode(
+    ".png",
+    cv2.cvtColor(processed, cv2.COLOR_RGB2BGR),
+)
 if success:
     st.download_button(
-        label="Download Processed Image (PNG)",
-        data=buf.tobytes(),
-        file_name="cgip_output.png",
+        "Download processed image",
+        data=encoded.tobytes(),
+        file_name="processed_image.png",
         mime="image/png",
     )
